@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily run of scripts/gh_keepalive.sh. Install:
+    cp scripts/com.ensia.gh-keepalive.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ensia.gh-keepalive.plist
+  Log: ~/Library/Logs/ensia-gh-keepalive.log
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ensia.gh-keepalive</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/mac/Projects/ensia-impact-chatbot/scripts/gh_keepalive.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>12</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/mac/Library/Logs/ensia-gh-keepalive.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/mac/Library/Logs/ensia-gh-keepalive.log</string>
+</dict>
+</plist>
