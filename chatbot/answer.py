@@ -10,7 +10,7 @@ If conversation history is supplied, a small rewriter call resolves
 follow-ups into standalone retrieval queries before embedding.
 
 Uses LiteLLM so the same code works with any provider — change
-CHATBOT_LLM_MODEL in .env to swap. Defaults to Groq llama-3.3-70b.
+CHATBOT_LLM_MODEL in .env to swap. Defaults to Groq gpt-oss-120b.
 
 API:
     from chatbot.answer import answer
@@ -56,16 +56,17 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = os.getenv("CHATBOT_LLM_MODEL", "gemini/gemini-2.5-flash")
-# Fallback chain tried in order after the primary fails. We interleave
-# providers (Gemini → Groq → Gemini → Groq) so a single-provider outage
-# doesn't take out two attempts in a row. Override via
-# CHATBOT_FALLBACK_MODELS=a,b,c.
+DEFAULT_MODEL = os.getenv("CHATBOT_LLM_MODEL", "groq/openai/gpt-oss-120b")
+# Fallback chain tried in order after the primary fails. A Gemini model
+# sits between the Groq ones so a single-provider outage doesn't take out
+# every attempt. Override via CHATBOT_FALLBACK_MODELS=a,b,c. A model the
+# provider has retired (or one with no API key) is skipped, not fatal —
+# see _MODEL_UNUSABLE_ERRORS.
 FALLBACK_MODELS: list[str] = [
     m.strip()
     for m in os.getenv(
         "CHATBOT_FALLBACK_MODELS",
-        "groq/llama-3.3-70b-versatile,gemini/gemini-2.0-flash,groq/llama-3.1-8b-instant",
+        "groq/qwen/qwen3.8-27b,gemini/gemini-2.5-flash,groq/openai/gpt-oss-20b",
     ).split(",")
     if m.strip()
 ]
@@ -90,6 +91,18 @@ _TRANSIENT_LLM_ERRORS: tuple[type[Exception], ...] = (
     litellm.exceptions.Timeout,
     litellm.exceptions.APIConnectionError,
 )
+
+# Errors that mean "this model can't be used at all right now": the
+# provider retired it (Groq answers `model_not_found` → NotFoundError),
+# or its API key is missing / wrong. Retrying the same model is useless,
+# so we park it on a long cooldown and move to the next model in the
+# chain. Without this, one retired model crashed every reply.
+_MODEL_UNUSABLE_ERRORS: tuple[type[Exception], ...] = (
+    litellm.exceptions.NotFoundError,
+    litellm.exceptions.AuthenticationError,
+    litellm.exceptions.PermissionDeniedError,
+)
+MODEL_UNUSABLE_COOLDOWN_S = float(os.getenv("CHATBOT_MODEL_UNUSABLE_COOLDOWN_S", "3600"))
 
 
 def _user_message_for_llm_error(exc: Exception) -> str:
@@ -193,6 +206,14 @@ def _complete_llm_with_retry(
                 "RateLimit on %s — cooled down for %.0fs",
                 m, RATE_LIMIT_COOLDOWN_S,
             )
+        except _MODEL_UNUSABLE_ERRORS as e:
+            last_exc = e
+            _set_cooldown(m, MODEL_UNUSABLE_COOLDOWN_S)
+            rate_limited_now.add(m)
+            logger.error(
+                "Model %s unusable (%s) — skipping it: %s",
+                m, type(e).__name__, str(e)[:160],
+            )
         except _TRANSIENT_LLM_ERRORS as e:
             last_exc = e
             logger.warning(
@@ -264,6 +285,14 @@ def _stream_llm_with_retry(
             if chunks:
                 # Already streamed — caller will surface refusal.
                 raise
+        except _MODEL_UNUSABLE_ERRORS as e:
+            last_exc = e
+            _set_cooldown(m, MODEL_UNUSABLE_COOLDOWN_S)
+            rate_limited_now.add(m)
+            logger.error(
+                "Model %s unusable (%s) — skipping it: %s",
+                m, type(e).__name__, str(e)[:160],
+            )
         except _TRANSIENT_LLM_ERRORS as e:
             last_exc = e
             logger.warning(
@@ -593,6 +622,8 @@ def _quick_complete(
                 return out
         except litellm.exceptions.RateLimitError:
             _set_cooldown(m)
+        except _MODEL_UNUSABLE_ERRORS:
+            _set_cooldown(m, MODEL_UNUSABLE_COOLDOWN_S)
         except _TRANSIENT_LLM_ERRORS:
             continue
         except Exception:

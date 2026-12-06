@@ -58,7 +58,7 @@
                                 ▼
         ┌────────────────────────────────────────────────────┐
         │ 6. LLM as router (LiteLLM → any provider)          │
-        │    Default: groq/llama-3.3-70b-versatile           │
+        │    Default: groq/openai/gpt-oss-120b           │
         │    Receives system prompt + history + top-5 +      │
         │    user message. System prompt routes to one of:   │
         │      • small talk → reply, no citations            │
@@ -149,7 +149,7 @@ but isn't currently implemented.
 - 675-chunk index is <100 MB
 - Supports metadata filters at query time (`topic`, `source_type`, `language`)
 
-### LLM as router (LiteLLM, default `groq/llama-3.3-70b-versatile`)
+### LLM as router (LiteLLM, default `groq/openai/gpt-oss-120b`)
 
 The LLM is the routing layer — every non-error path goes through one
 `litellm.completion(...)` call. The system prompt instructs it to pick
@@ -203,7 +203,7 @@ After the LLM returns, two passes run on the answer text:
 #### Provider configuration
 
 - Provider/model selected via `CHATBOT_LLM_MODEL` in `.env`. Examples:
-  `groq/llama-3.3-70b-versatile`, `groq/llama-3.1-8b-instant`,
+  `groq/openai/gpt-oss-120b`, `groq/openai/gpt-oss-20b`,
   `anthropic/claude-sonnet-4-5`, `openai/gpt-5`, `gemini/gemini-2.5-pro`.
 - API keys in `.env` (gitignored): `GROQ_API_KEY`, `ANTHROPIC_API_KEY`,
   `OPENAI_API_KEY`, `GEMINI_API_KEY`.

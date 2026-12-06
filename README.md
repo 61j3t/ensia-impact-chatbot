@@ -71,7 +71,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The chatbot uses [LiteLLM](https://github.com/BerriAI/litellm) so swapping LLM providers is a one-line change in `.env`. Default is `groq/llama-3.3-70b-versatile`.
+The chatbot uses [LiteLLM](https://github.com/BerriAI/litellm) so swapping LLM providers is a one-line change in `.env`. Default is `groq/openai/gpt-oss-120b`.
 
 ## Pipeline
 
