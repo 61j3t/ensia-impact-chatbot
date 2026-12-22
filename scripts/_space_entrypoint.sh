@@ -37,8 +37,27 @@ SIDECAR_PID=$!
 sleep 1
 
 echo "▶ starting Telegram bot (Telethon / MTProto)"
-python -m chatbot.telegram_bot_telethon &
+# Restart the bot whenever it exits, for any reason.
+(
+    child=
+    trap 'kill "$child" 2>/dev/null; exit 0' SIGTERM SIGINT
+    while true; do
+        python -m chatbot.telegram_bot_telethon &
+        child=$!
+        code=0
+        wait "$child" || code=$?
+        echo "▶ bot exited with $code; restarting in 15s"
+        sleep 15
+    done
+) &
 BOT_PID=$!
+
+# The repo stores synced data but not the matching index, so catch the
+# index up once at boot. The running bot picks up the new index itself.
+(
+    sleep 120
+    python -m chatbot.index || echo "▶ boot index refresh failed; keeping the shipped index"
+) &
 
 # Shut everything down on container stop.
 trap 'kill $SIDECAR_PID $BOT_PID 2>/dev/null || true' SIGTERM SIGINT

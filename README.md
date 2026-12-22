@@ -91,7 +91,7 @@ The script chains all four stages and is safe to re-run anytime — perfect for 
 | 3. Merge OCR into chat | Always; rewrites file only if content changed | — |
 | 4. Scrape ensia.edu.dz | Re-fetches only pages whose `modified` timestamp changed | Unchanged pages skipped via the manifest |
 | 5. Scrape v2v.ensia.edu.dz | Always re-renders (single-page app, no `modified` signal) | — |
-| 6. Build retrieval index | Adds new chunks; full rebuild if any source data is newer than the index | Re-runs are no-ops when nothing changed |
+| 6. Build retrieval index | Re-embeds only changed text, then replaces the old index in one step | Re-runs are no-ops when nothing changed |
 
 ### Manual / per-stage runs
 
@@ -99,7 +99,7 @@ The script chains all four stages and is safe to re-run anytime — perfect for 
 .venv/bin/python scripts/01_extract_pdfs.py
 .venv/bin/python scripts/02_ocr_images.py    # add --rebuild to force re-OCR
 .venv/bin/python scripts/03_merge_ocr.py
-.venv/bin/python -m chatbot.index            # add --rebuild to wipe and re-embed
+.venv/bin/python -m chatbot.index            # add --rebuild to re-embed everything
 
 .venv/bin/python -m chatbot.retrieve "what advice for ENSIA students?"
 PYTHONPATH=. .venv/bin/python -m chatbot.answer "what is the CDE at ENSIA?"

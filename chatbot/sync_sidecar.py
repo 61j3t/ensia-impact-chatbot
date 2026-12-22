@@ -1,7 +1,8 @@
 """Tiny FastAPI app the HF Space exposes on port 7860.
 
-Three endpoints:
-    GET  /              — health, used by HF's healthcheck
+Main endpoints:
+    GET  /              — sidecar is up, used by HF's healthcheck
+    GET  /healthz       — bot can really search + answer (503 if not)
     POST /sync          — spawn scripts/_run_sync.py detached
     GET  /sync/status   — read the on-disk state file written by the wrapper
 
@@ -26,6 +27,9 @@ from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from chatbot import health as bot_health
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE_FILE = Path(os.environ.get("SYNC_STATE_FILE", "/tmp/ensia_sync.state.json"))
@@ -86,6 +90,21 @@ def _read_state() -> dict:
 async def health() -> dict:
     """Simple health probe used by HF's container monitor."""
     return {"ok": True, "service": "ensia-impact-bot/sidecar"}
+
+
+@app.get("/healthz")
+def healthz() -> JSONResponse:
+    """Result of the bot's own self-check. The keepalive workflow fails
+    (and GitHub emails the owner) when this is not 200."""
+    state = bot_health.read()
+    sync = _read_state()
+    state["sync"] = {
+        "running": bool(sync.get("running")),
+        "exitCode": sync.get("exitCode"),
+        "endedAt": sync.get("endedAt"),
+        "failed": bool(sync.get("error")) or sync.get("exitCode") not in (None, 0),
+    }
+    return JSONResponse(state, status_code=200 if state["ok"] else 503)
 
 
 # ── /ask: stress-test endpoint ─────────────────────────────────────────
@@ -199,8 +218,7 @@ async def sync_start(x_sync_token: str | None = Header(default=None)) -> dict:
     proc = subprocess.Popen(
         [sys.executable, "scripts/_run_sync.py"],
         cwd=str(ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        # stdout/stderr inherited: sync failures show up in the Space logs.
         stdin=subprocess.DEVNULL,
         start_new_session=True,
         close_fds=True,

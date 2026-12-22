@@ -28,17 +28,25 @@ Usage from CLI (quick smoke-test):
     .venv/bin/python -m chatbot.retrieve "C'est quoi le Startup Factory?" --no-rerank
 
 Models are loaded lazily on first .search() call so importing the module
-is cheap.
+is cheap. The index itself is held in memory and refreshed when a sync
+swaps in a new one.
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import re
+import shutil
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import chromadb
+import numpy as np
 import torch
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
@@ -59,6 +67,8 @@ def _best_device() -> str:
         return "mps"
     return "cpu"
 
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "chatbot/chroma_db"
@@ -87,6 +97,8 @@ RRF_K = 60
 # to the fusion. Slightly bigger than CANDIDATE_POOL so a doc that's
 # only ranked by one of the two still has a chance to surface.
 PER_RANKER_POOL = 60
+# How often (at most) a search checks whether a sync swapped in a new index.
+RELOAD_CHECK_S = 30.0
 
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
@@ -176,6 +188,59 @@ def _diversify(
     return out
 
 
+@dataclass(frozen=True)
+class _Corpus:
+    """Immutable in-memory copy of the index. Searches never touch the
+    Chroma files, so a sync replacing them can't break a live process."""
+    ids: list[str]
+    docs: list[str]
+    metas: list[dict[str, Any]]
+    embeddings: np.ndarray  # (n, dim), L2-normalized
+    idx_by_id: dict[str, int]
+    bm25: BM25Okapi
+
+
+def read_collection(db_path: Path) -> dict[str, Any]:
+    """Read every chunk + embedding from the index at `db_path`.
+
+    Works on a private temp copy: Chroma caches one client per path for
+    the process lifetime, so reopening the real path after a swap would
+    return the old, deleted collection."""
+    tmp = Path(tempfile.mkdtemp(prefix="ensia_index_"))
+    try:
+        copy = tmp / "db"
+        shutil.copytree(db_path, copy)
+        client = chromadb.PersistentClient(path=str(copy))
+        try:
+            return client.get_collection(COLLECTION_NAME).get(
+                include=["documents", "metadatas", "embeddings"]
+            )
+        finally:
+            close = getattr(client, "close", None)
+            if close:
+                close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _load_corpus(db_path: Path) -> _Corpus:
+    data = read_collection(db_path)
+    ids = list(data["ids"])
+    if not ids:
+        raise RuntimeError(f"index at {db_path} is empty")
+    emb = np.asarray(data["embeddings"], dtype=np.float32)
+    emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
+    docs = [d or "" for d in data["documents"]]
+    return _Corpus(
+        ids=ids,
+        docs=docs,
+        metas=[m or {} for m in data["metadatas"]],
+        embeddings=emb,
+        idx_by_id={id_: i for i, id_ in enumerate(ids)},
+        bm25=BM25Okapi([_tokenize(d) for d in docs]),
+    )
+
+
 class Retriever:
     def __init__(
         self,
@@ -185,28 +250,48 @@ class Retriever:
         embed_device: str | None = None,
         rerank_device: str | None = None,
     ):
-        self._client = chromadb.PersistentClient(path=str(db_path))
-        self._collection = self._client.get_collection(COLLECTION_NAME)
+        self._db_path = Path(db_path)
+        self._reload_lock = threading.Lock()
+        self._model_lock = threading.Lock()
+        self._next_check = time.monotonic() + RELOAD_CHECK_S
+        self._signature = self._disk_signature()
+        self._corpus = _load_corpus(self._db_path)
         self._model_name = model_name
         self._reranker_name = reranker_name
         self._embed_device = embed_device or _best_device()
         self._rerank_device = rerank_device or _best_device()
         self._model: SentenceTransformer | None = None
         self._reranker: CrossEncoder | None = None
-        # BM25 index — lazily populated by _bm25_lazy(). We hold the
-        # full corpus in memory (~1.6M chars at current scale) so
-        # candidates surfaced ONLY by BM25 (not by dense) can still be
-        # turned into result dicts without a second chroma round-trip.
-        self._bm25: BM25Okapi | None = None
-        self._bm25_ids: list[str] = []
-        self._bm25_docs: list[str] = []
-        self._bm25_metas: list[dict[str, Any]] = []
-        self._bm25_idx_by_id: dict[str, int] = {}
+
+    def _disk_signature(self) -> tuple | None:
+        try:
+            st = (self._db_path / "chroma.sqlite3").stat()
+        except OSError:
+            return None  # mid-swap or missing
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _current_corpus(self) -> _Corpus:
+        """The corpus to search, refreshed if a sync replaced the index.
+        Any failure to load the new one keeps the old one in service."""
+        if time.monotonic() >= self._next_check and self._reload_lock.acquire(blocking=False):
+            try:
+                self._next_check = time.monotonic() + RELOAD_CHECK_S
+                sig = self._disk_signature()
+                if sig is not None and sig != self._signature:
+                    self._corpus = _load_corpus(self._db_path)
+                    self._signature = sig
+                    logger.info("index reloaded: %d chunks", len(self._corpus.ids))
+            except Exception:
+                logger.exception("index reload failed; still serving the previous index")
+            finally:
+                self._reload_lock.release()
+        return self._corpus
 
     def _model_lazy(self) -> SentenceTransformer:
-        if self._model is None:
-            self._model = SentenceTransformer(self._model_name, device=self._embed_device)
-        return self._model
+        with self._model_lock:
+            if self._model is None:
+                self._model = SentenceTransformer(self._model_name, device=self._embed_device)
+            return self._model
 
     def _reranker_lazy(self) -> CrossEncoder:
         if self._reranker is None:
@@ -217,63 +302,43 @@ class Retriever:
             )
         return self._reranker
 
-    def _bm25_lazy(self) -> BM25Okapi:
-        """Build the BM25 index over the entire chroma collection on
-        first use. ~1s for our corpus; held for the process lifetime."""
-        if self._bm25 is None:
-            data = self._collection.get(include=["documents", "metadatas"])
-            self._bm25_ids = data["ids"]
-            self._bm25_docs = data["documents"]
-            self._bm25_metas = data["metadatas"]
-            self._bm25_idx_by_id = {id_: i for i, id_ in enumerate(self._bm25_ids)}
-            tokenized = [_tokenize(d) for d in self._bm25_docs]
-            self._bm25 = BM25Okapi(tokenized)
-        return self._bm25
+    def _embed(self, query: str) -> np.ndarray:
+        return np.asarray(self._model_lazy().encode(
+            [query], normalize_embeddings=True, show_progress_bar=False,
+        )[0], dtype=np.float32)
 
     def _rank_one_query(
-        self, query: str, where: dict | None, n: int
-    ) -> tuple[list[str], list[str], dict[str, dict[str, Any]]]:
+        self, corpus: _Corpus, query: str, where: dict | None, n: int
+    ) -> tuple[list[str], list[str], dict[str, float]]:
         """Dense + BM25 rankings for one query string. Returns
-        (dense_ids, bm25_ids, lookup), where lookup maps doc_id → a
-        candidate dict (text + metadata + dense_score) for every id the
-        dense search returned. BM25-only ids are materialised by the
-        caller from the in-memory corpus."""
-        embedding = self._model_lazy().encode(
-            [query], normalize_embeddings=True, show_progress_bar=False,
-        )[0].tolist()
-        dense_result = self._collection.query(
-            query_embeddings=[embedding],
-            n_results=n,
-            where=where,
-            include=["documents", "metadatas", "distances"],
-        )
-        dense_ids = list(dense_result["ids"][0])
-        lookup: dict[str, dict[str, Any]] = {}
-        for i, doc_id in enumerate(dense_ids):
-            lookup[doc_id] = {
-                "id": doc_id,
-                "text": dense_result["documents"][0][i],
-                "metadata": dense_result["metadatas"][0][i],
-                "dense_score": 1.0 - dense_result["distances"][0][i],
-            }
+        (dense_ids, bm25_ids, dense_scores). If embedding fails, the
+        keyword ranking still answers on its own."""
+        def allowed(i: int) -> bool:
+            return where is None or _match_where(corpus.metas[i], where)
 
-        bm25 = self._bm25_lazy()
-        tokens = _tokenize(query)
+        dense_scores: dict[str, float] = {}
+        try:
+            sims = corpus.embeddings @ self._embed(query)
+            for i in np.argsort(-sims, kind="stable"):
+                if len(dense_scores) >= n:
+                    break
+                if allowed(i):
+                    dense_scores[corpus.ids[i]] = float(sims[i])
+        except Exception:
+            logger.exception("dense search failed; using keyword search only")
+            dense_scores = {}
+
         bm25_ids: list[str] = []
+        tokens = _tokenize(query)
         if tokens:
-            scores = bm25.get_scores(tokens)
-            # Argsort descending; keep only positive-scoring docs (zero
-            # = no token overlap, not informative).
-            order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
-            for i in order[:n]:
+            scores = corpus.bm25.get_scores(tokens)
+            # Keep only positive-scoring docs (zero = no token overlap).
+            for i in np.argsort(-scores, kind="stable")[:n]:
                 if scores[i] <= 0:
                     break
-                # Apply chroma-style `where` filter post-hoc so BM25 and
-                # dense agree on filtering.
-                if where is not None and not _match_where(self._bm25_metas[i], where):
-                    continue
-                bm25_ids.append(self._bm25_ids[i])
-        return dense_ids, bm25_ids, lookup
+                if allowed(i):
+                    bm25_ids.append(corpus.ids[i])
+        return list(dense_scores), bm25_ids, dense_scores
 
     def search(
         self,
@@ -330,44 +395,35 @@ class Retriever:
         # Stage 1: dense + BM25 ranking per query. Pull a wide pool so RRF
         # fusion has range to work with.
         n_per_ranker = max(PER_RANKER_POOL, candidate_pool, k)
+        # One corpus for the whole search, even if a reload lands midway.
+        corpus = self._current_corpus()
         rankings: list[list[str]] = []
-        merged_lookup: dict[str, dict[str, Any]] = {}
+        best_dense: dict[str, float] = {}
         for q in queries:
-            dense_ids, bm25_ids, lookup = self._rank_one_query(q, where, n_per_ranker)
+            dense_ids, bm25_ids, dense_scores = self._rank_one_query(
+                corpus, q, where, n_per_ranker
+            )
             rankings.append(dense_ids)
             rankings.append(bm25_ids)
-            for doc_id, c in lookup.items():
-                # Keep the strongest dense_score seen for this id across
-                # the query variants.
-                if (
-                    doc_id not in merged_lookup
-                    or c["dense_score"] > merged_lookup[doc_id]["dense_score"]
-                ):
-                    merged_lookup[doc_id] = c
+            for doc_id, score in dense_scores.items():
+                # Keep the strongest dense score across query variants.
+                best_dense[doc_id] = max(score, best_dense.get(doc_id, score))
 
         # Stage 2: fuse every ranking with RRF, then materialise the top
-        # candidate_pool into candidate dicts. Prefer merged_lookup for
-        # text+metadata; fall back to the in-memory BM25 corpus for docs
-        # only surfaced lexically.
+        # candidate_pool into candidate dicts.
         fused = _rrf_merge(rankings)
         candidates: list[dict[str, Any]] = []
-        for doc_id, fused_score in sorted(fused.items(), key=lambda kv: kv[1], reverse=True):
-            if doc_id in merged_lookup:
-                c = dict(merged_lookup[doc_id])
-            else:
-                idx = self._bm25_idx_by_id.get(doc_id)
-                if idx is None:
-                    continue
-                c = {
-                    "id": doc_id,
-                    "text": self._bm25_docs[idx],
-                    "metadata": self._bm25_metas[idx],
-                    "dense_score": 0.0,
-                }
-            c["score"] = fused_score
-            candidates.append(c)
-            if len(candidates) >= candidate_pool:
-                break
+        for doc_id, fused_score in sorted(
+            fused.items(), key=lambda kv: kv[1], reverse=True
+        )[:candidate_pool]:
+            i = corpus.idx_by_id[doc_id]
+            candidates.append({
+                "id": doc_id,
+                "text": corpus.docs[i],
+                "metadata": corpus.metas[i],
+                "dense_score": best_dense.get(doc_id, 0.0),
+                "score": fused_score,
+            })
 
         # Stage 3 (optional): cross-encoder rerank on the fused pool. We
         # rerank against the ORIGINAL query — faithful to what the user

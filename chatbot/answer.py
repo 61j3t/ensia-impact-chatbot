@@ -82,8 +82,8 @@ RATE_LIMIT_COOLDOWN_S = float(os.getenv("CHATBOT_RATE_LIMIT_COOLDOWN_S", "60"))
 HARD_REFUSAL_THRESHOLD = 0.20
 SOFT_REFUSAL_THRESHOLD = 0.50
 
-# Transient errors we retry on. Anything else propagates immediately so
-# we don't hide real bugs behind retries.
+# Transient errors we retry on the same model. Any other error is logged
+# with a traceback and moves on to the next model.
 _TRANSIENT_LLM_ERRORS: tuple[type[Exception], ...] = (
     litellm.exceptions.ServiceUnavailableError,
     litellm.exceptions.RateLimitError,
@@ -197,7 +197,11 @@ def _complete_llm_with_retry(
                 model=m, messages=messages,
                 temperature=temperature, timeout=timeout,
             )
-            return r.choices[0].message.content.strip(), m
+            text = (r.choices[0].message.content or "").strip()
+            if text:
+                return text, m
+            last_exc = RuntimeError(f"{m} returned an empty answer")
+            logger.warning("%s", last_exc)
         except litellm.exceptions.RateLimitError as e:
             last_exc = e
             _set_cooldown(m)
@@ -220,6 +224,12 @@ def _complete_llm_with_retry(
                 "LLM completion failed on %s (%s): %s",
                 m, type(e).__name__, str(e)[:120],
             )
+        except Exception as e:
+            # Unknown provider error (bad request, odd payload…). Try the
+            # next model instead of failing the whole reply.
+            last_exc = e
+            rate_limited_now.add(m)
+            logger.exception("Unexpected LLM error on %s — trying the next model", m)
     assert last_exc is not None  # unreachable: attempts list is non-empty
     raise last_exc
 
@@ -273,7 +283,11 @@ def _stream_llm_with_retry(
                 except Exception:
                     # UI plumbing; never let it kill the read loop.
                     pass
-            return "".join(chunks).strip(), m
+            text = "".join(chunks).strip()
+            if text:
+                return text, m
+            last_exc = RuntimeError(f"{m} returned an empty answer")
+            logger.warning("%s", last_exc)
         except litellm.exceptions.RateLimitError as e:
             last_exc = e
             _set_cooldown(m)
@@ -299,6 +313,14 @@ def _stream_llm_with_retry(
                 "LLM stream failed on %s (%s): %s",
                 m, type(e).__name__, str(e)[:120],
             )
+            if chunks:
+                raise
+        except Exception as e:
+            # Unknown provider error (bad request, odd payload…). Try the
+            # next model instead of failing the whole reply.
+            last_exc = e
+            rate_limited_now.add(m)
+            logger.exception("Unexpected LLM error on %s — trying the next model", m)
             if chunks:
                 raise
     assert last_exc is not None
@@ -631,6 +653,14 @@ def _quick_complete(
     return None
 
 
+def ping_llm() -> bool:
+    """True if at least one model in the chain can answer right now."""
+    return _quick_complete(
+        [{"role": "user", "content": "Reply with the word OK."}],
+        DEFAULT_MODEL, timeout=20, max_tokens=200,
+    ) is not None
+
+
 def _strip_wrapping_quotes(text: str) -> str:
     if (text.startswith('"') and text.endswith('"')) or (
         text.startswith("'") and text.endswith("'")
@@ -824,10 +854,15 @@ def answer(
 
     # ── Retrieve always; pass whatever we get to the LLM ─────────────────
     t0 = time.monotonic()
-    hits = retriever.search(
-        retrieval_query, k=k, rerank=rerank,
-        extra_queries=extra_queries or None,
-    )
+    search_failed = False
+    try:
+        hits = retriever.search(
+            retrieval_query, k=k, rerank=rerank,
+            extra_queries=extra_queries or None,
+        )
+    except Exception:
+        logger.exception("retrieval failed; answering without context")
+        hits, search_failed = [], True
     retrieval_s = time.monotonic() - t0
     top_score = hits[0]["score"] if hits else 0.0
     sources = _format_sources(hits)
@@ -839,7 +874,15 @@ def answer(
     else:
         tier = "low"
 
-    context_block = _build_context(hits) if hits else "(no relevant content found)"
+    if hits:
+        context_block = _build_context(hits)
+    elif search_failed:
+        context_block = (
+            "(the search system is temporarily down — for a server question, "
+            "say so and ask the user to try again later)"
+        )
+    else:
+        context_block = "(no relevant content found)"
     # Trailing language directive keyed on the CURRENT query (not the
     # conversation history) — otherwise an earlier Arabic turn makes the
     # model answer a later English question in Arabic. Last line the model
@@ -878,8 +921,8 @@ def answer(
             answer_text, model_used = _complete_llm_with_retry(
                 model, messages, temperature=0.2, timeout=LLM_TIMEOUT_S,
             )
-    except _TRANSIENT_LLM_ERRORS as e:
-        logger.warning(
+    except Exception as e:
+        logger.error(
             "LLM unavailable after %d attempts: %s",
             len(_llm_attempt_specs(model, FALLBACK_MODELS)),
             type(e).__name__,

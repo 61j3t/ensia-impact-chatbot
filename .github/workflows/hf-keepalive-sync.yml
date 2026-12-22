@@ -71,3 +71,20 @@ jobs:
           resp=$(curl -sS -X POST -H "X-Sync-Token: $SYNC_TOKEN" \
                  --max-time 30 "$SPACE_URL/sync")
           echo "sync response: $resp"
+
+      - name: Check the bot can really answer
+        if: always()
+        run: |
+          # A failure here makes GitHub email the owner. Retries cover a
+          # Space that is still booting (about 5 minutes).
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /tmp/health.json -w "%{http_code}" --max-time 30 "$SPACE_URL/healthz" || true)
+            echo "try $i: http=$code $(cat /tmp/health.json 2>/dev/null | head -c 500)"
+            [ "$code" = "200" ] && break
+            [ "$i" = "12" ] && { echo "::error::the bot is broken"; exit 1; }
+            sleep 30
+          done
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('/tmp/health.json'))['sync']['failed'] else 1)"; then
+            echo "::error::the bot answers, but its last data sync failed"
+            exit 1
+          fi
