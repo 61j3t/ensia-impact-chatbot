@@ -5,7 +5,7 @@
 #   - PDF extraction always re-runs (fast, ~5s)
 #   - OCR is cached per-photo and per-scanned-PDF (only new ones get OCR'd)
 #   - Merge always re-runs (fast)
-#   - Index adds new chunks; full rebuild only when data is newer than index
+#   - Index re-embeds only changed text, then replaces the old index in one step
 #
 # Use --rebuild to force re-OCR and a fresh index from scratch.
 #
@@ -72,30 +72,9 @@ echo
 echo "▶ 6/8  Crawl chat-shared links (multi-page, httpx + Playwright fallback)"
 "$PY" scripts/06_fetch_chat_links.py $REBUILD_FLAG
 
-# If any source data is newer than the index, force a rebuild so the
-# index reflects the updated content.
-INDEX_FILE="chatbot/chroma_db/chroma.sqlite3"
-INDEX_REBUILD=""
-if [[ -n "$REBUILD_FLAG" ]]; then
-    INDEX_REBUILD="--rebuild"
-elif [[ -f "$INDEX_FILE" ]]; then
-    for src in \
-        "data/messages_enriched.json" \
-        "data/external_text/ensia_edu_dz/_summary.json" \
-        "data/external_text/v2v_ensia/_summary.json" \
-        "data/external_text/chat_links/_manifest.json"; do
-        if [[ -f "$src" && "$src" -nt "$INDEX_FILE" ]]; then
-            echo
-            echo "  ($src is newer than the index → forcing index rebuild)"
-            INDEX_REBUILD="--rebuild"
-            break
-        fi
-    done
-fi
-
 echo
 echo "▶ 7/8  Build / refresh retrieval index"
-"$PY" -m chatbot.index $INDEX_REBUILD
+"$PY" -m chatbot.index $REBUILD_FLAG
 
 echo
 echo "▶ 8/8  Write data status snapshot for the dashboard"

@@ -7,6 +7,9 @@ __pycache__/
 # ChromaDB persistent store — committed for deployment so HF Spaces and
 # other ephemeral hosts don't have to re-embed on every cold start.
 
+# Temporary folders used while an index is being built / swapped.
+chatbot/chroma_db.*
+
 # Secrets — API keys, etc.
 .env
 .env.*

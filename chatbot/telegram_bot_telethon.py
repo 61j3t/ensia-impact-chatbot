@@ -51,7 +51,8 @@ from telethon.tl.types import (
     ReactionEmoji,
 )
 
-from chatbot.answer import answer
+from chatbot import health
+from chatbot.answer import answer, ping_llm
 from chatbot.memory import ConversationMemory
 from chatbot.retrieve import Retriever
 
@@ -623,6 +624,50 @@ async def _clear_reaction(client, event, was_set: bool):
         logger.debug("clear reaction failed", exc_info=True)
 
 
+# ─── self-check ─────────────────────────────────────────────────────────
+
+SELF_CHECK_EVERY_S = 600
+LLM_CHECK_EVERY_S = 6 * 3600
+LLM_RECHECK_EVERY_S = 1800  # while the last check failed
+MAX_SEARCH_FAILURES = 3
+
+
+async def _self_check_loop() -> None:
+    """Search for real every 10 min and ping the LLM chain every 6 h, then
+    write the result for the sidecar's /healthz. If search keeps failing,
+    exit so the entrypoint starts a fresh process."""
+    failures = 0
+    llm_ok, llm_next = True, 0.0
+    while True:
+        error = None
+        try:
+            hits = await asyncio.to_thread(
+                _retriever.search, "ENSIA incubator", k=1, rerank=False
+            )
+            if not hits:
+                error = "search returned nothing"
+        except Exception as e:
+            logger.exception("self-check search failed")
+            error = f"search: {type(e).__name__}"
+        failures = failures + 1 if error else 0
+
+        if time.monotonic() >= llm_next:
+            llm_ok = await asyncio.to_thread(ping_llm)
+            llm_next = time.monotonic() + (LLM_CHECK_EVERY_S if llm_ok else LLM_RECHECK_EVERY_S)
+        if not llm_ok:
+            logger.error("self-check: no LLM model answered")
+            error = error or "llm: no model answered"
+
+        try:
+            health.write(ok=error is None, error=error)
+        except Exception:
+            logger.exception("could not write the health file")
+        if failures >= MAX_SEARCH_FAILURES:
+            logger.critical("search failed %d checks in a row; restarting", failures)
+            os._exit(1)
+        await asyncio.sleep(SELF_CHECK_EVERY_S)
+
+
 # ─── main ───────────────────────────────────────────────────────────────
 
 async def _setup_client() -> TelegramClient:
@@ -882,7 +927,11 @@ async def _run() -> None:
         )
 
     logger.info("Bot ready, listening for updates…")
-    await client.run_until_disconnected()
+    check_task = asyncio.create_task(_self_check_loop())  # keep a reference
+    try:
+        await client.run_until_disconnected()
+    finally:
+        check_task.cancel()
 
 
 def main() -> None:

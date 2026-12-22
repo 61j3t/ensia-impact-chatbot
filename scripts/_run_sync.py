@@ -59,6 +59,7 @@ def main() -> int:
         lastLine="",
         exitCode=None,
         endedAt=None,
+        error=None,
     )
     # Truncate the log on each fresh run.
     LOG.write_text("")
@@ -111,6 +112,10 @@ def main() -> int:
         exitCode=exit_code,
         endedAt=_now(),
     )
+    print(f"[sync] pipeline exit code {exit_code}", flush=True)
+    if exit_code != 0:
+        tail = LOG.read_text(errors="replace").splitlines()[-30:]
+        print("\n".join(f"[sync] {line}" for line in tail), flush=True)
 
     # ── HF Space persistence shim ───────────────────────────────────────
     # The HF Space filesystem is ephemeral: every container restart wipes
@@ -131,20 +136,14 @@ def main() -> int:
             # data only disappears on the next restart.
             import traceback
             err = traceback.format_exc()
-            write_state(error=f"git push failed (sync data is OK in-memory): {err[:300]}")
+            print(f"[sync] saving to the Space repo failed:\n{err}", flush=True)
+            write_state(error=f"git push failed (sync data is OK in-memory): {err[-300:]}")
     return exit_code
 
 
 def _hf_commit_back() -> None:
-    """Upload the pipeline's data deltas to the HF Space repo via the
-    huggingface_hub Hub API.
-
-    Earlier versions drove `git push` from inside the container, but
-    pushing LFS-tracked files (chroma_db) needs LFS auth that plain
-    git Basic-auth doesn't satisfy ("This repository uses Git LFS"
-    error). `HfApi.upload_folder` talks the Hub's own multipart
-    protocol, which handles LFS transparently and does delta uploads
-    so unchanged blobs aren't re-shipped."""
+    """Upload the pipeline's text/JSON deltas to the HF Space repo via the
+    Hub API, which handles auth and LFS without a local git push."""
     from huggingface_hub import HfApi
 
     token = os.environ["HF_WRITE_TOKEN"]
@@ -160,7 +159,10 @@ def _hf_commit_back() -> None:
         "data/extracted_text/**",
         "data/ocr_text/**",
         "data/_status.json",
-        "chatbot/chroma_db/**",
+        # NOT chatbot/chroma_db: each copy adds ~20 MB of LFS storage that
+        # is never freed, and filled the Space's 1 GB quota. The container
+        # refreshes the index from data/ at boot instead (see
+        # _space_entrypoint.sh).
     ]
     ignore_patterns = [
         # Defense in depth — never ship secrets / session files.
