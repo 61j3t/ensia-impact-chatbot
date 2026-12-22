@@ -77,3 +77,22 @@ def test_filter(corpus):
     seed(corpus)
     r = corpus.retrieve.Retriever(db_path=corpus.path)
     assert r.search("topic3", rerank=False, source_type="pdf") == []
+
+
+def test_swap_never_renames_the_live_folder(corpus, monkeypatch):
+    """overlayfs (Docker) raises EXDEV when an image folder is renamed."""
+    from pathlib import Path
+    seed(corpus)
+    shipped = {corpus.path, *(p for p in corpus.path.iterdir() if p.is_dir())}
+    real = Path.rename
+
+    def rename(self, target):
+        if self in shipped:
+            raise OSError(18, "Invalid cross-device link")
+        return real(self, target)
+    monkeypatch.setattr(Path, "rename", rename)
+    corpus.chunks.append(make_chunk(20, "fresh20 news"))
+    corpus.index.build_index()
+    assert ids(corpus.retrieve.Retriever(db_path=corpus.path), "fresh20")[0] == "chat_20"
+    assert len([p for p in corpus.path.iterdir() if p.is_dir()]) == 1
+    assert [p.name for p in corpus.path.parent.glob("chroma_db.*")] == ["chroma_db.lock"]

@@ -95,17 +95,21 @@ def _embed_texts(texts: list[str]) -> list[np.ndarray]:
 
 
 def _swap_in(new: Path) -> None:
-    old = _side_path(".old")
-    shutil.rmtree(old, ignore_errors=True)
-    if DB_PATH.exists():
-        DB_PATH.rename(old)
-    try:
-        new.rename(DB_PATH)
-    except OSError:
-        if old.exists():
-            old.rename(DB_PATH)
-        raise
-    shutil.rmtree(old, ignore_errors=True)
+    """Replace the live index with `new`.
+
+    Docker's overlayfs refuses to rename a folder that shipped with the
+    image, so move the contents: vector folders first (they have unique
+    names), then chroma.sqlite3. That one atomic file replace is what makes
+    the new index live. The old vector folders go last."""
+    DB_PATH.mkdir(exist_ok=True)
+    fresh = {p.name for p in new.iterdir() if p.is_dir()}
+    for name in fresh:
+        (new / name).rename(DB_PATH / name)
+    (new / "chroma.sqlite3").replace(DB_PATH / "chroma.sqlite3")
+    for p in DB_PATH.iterdir():
+        if p.is_dir() and p.name not in fresh:
+            shutil.rmtree(p, ignore_errors=True)
+    shutil.rmtree(new, ignore_errors=True)
 
 
 def build_index(rebuild: bool = False) -> None:

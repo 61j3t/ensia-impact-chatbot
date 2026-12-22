@@ -278,7 +278,10 @@ class Retriever:
                 self._next_check = time.monotonic() + RELOAD_CHECK_S
                 sig = self._disk_signature()
                 if sig is not None and sig != self._signature:
-                    self._corpus = _load_corpus(self._db_path)
+                    corpus = _load_corpus(self._db_path)
+                    if self._disk_signature() != sig:
+                        raise RuntimeError("index changed while loading; will retry")
+                    self._corpus = corpus
                     self._signature = sig
                     logger.info("index reloaded: %d chunks", len(self._corpus.ids))
             except Exception:
